@@ -30,6 +30,31 @@ UPSTREAM = os.environ.get("KVMON_UPSTREAM", "http://127.0.0.1:8080")
 LISTEN_HOST = os.environ.get("KVMON_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("KVMON_PORT", "8081"))
 N_CTX = int(os.environ.get("KVMON_NCTX", "8192"))
+# When set, dump the tools[] of the next request carrying tools to this file
+# (name + approx token cost), then stop. Diagnostic for context-bloat analysis.
+CAPTURE = os.environ.get("KVMON_CAPTURE")
+_captured = False
+
+
+def _dump_tools(tools):
+    global _captured
+    if _captured or not CAPTURE:
+        return
+    rows = []
+    for t in tools:
+        fn = (t.get("function") or {}) if isinstance(t, dict) else {}
+        name = fn.get("name", "?")
+        chars = len(json.dumps(t))
+        rows.append((chars, name))
+    rows.sort(reverse=True)
+    total = sum(c for c, _ in rows)
+    with open(CAPTURE, "w") as f:
+        f.write(f"tools: {len(rows)}   approx tokens: ~{total // 4} "
+                f"({total} chars)\n\n")
+        f.write(f"{'~tokens':>8}  {'chars':>6}  tool\n")
+        for c, n in rows:
+            f.write(f"{c // 4:>8}  {c:>6}  {n}\n")
+    _captured = True
 
 _lock = threading.Lock()
 _history = deque(maxlen=1000)
@@ -255,6 +280,8 @@ class Handler(BaseHTTPRequestHandler):
                 o = json.loads(body)
                 o.setdefault("cache_prompt", True)   # enable prefix reuse
                 o["timings_per_token"] = True         # ensure timings returned
+                if o.get("tools"):
+                    _dump_tools(o["tools"])
                 body = json.dumps(o).encode()
             except Exception:
                 pass
