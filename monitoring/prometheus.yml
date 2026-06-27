@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # llama-server internal metrics (throughput, KV, decode batches)
+  - job_name: llama-server
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8080"]
+
+  # kvmon proxy metrics (per-request prefix-hit, TPOT, KV high-water)
+  - job_name: kvmon
+    metrics_path: /kvmon/metrics
+    static_configs:
+      - targets: ["host.docker.internal:8081"]

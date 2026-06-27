@@ -39,6 +39,9 @@ def main():
         print(f" prefix hit rate : {bar(s['overall_hit_pct'])} "
               f"{s['overall_hit_pct']:.1f}%")
         print(f" gen tokens      : {s['gen_tokens_total']:>8}")
+        ttft = s.get('avg_ttft_ms')
+        print(f" avg TTFT        : {ttft:.1f} ms" if ttft
+              else " avg TTFT        : n/a")
         avg = s['avg_tpot_ms']
         print(f" avg TPOT        : {avg:.2f} ms/tok"
               f"   ({1000/avg:.1f} tok/s)" if avg else " avg TPOT        : n/a")
@@ -47,14 +50,15 @@ def main():
         print("-" * 78)
         print(" recent requests (newest last)")
         print(f" {'time':>8} {'prompt':>7} {'cached':>7} {'hit%':>6} "
-              f"{'gen':>5} {'TPOT':>8} {'tok/s':>7} {'KV':>7}")
+              f"{'gen':>5} {'TTFT':>8} {'TPOT':>8} {'tok/s':>7} {'KV':>7}")
         for r in s["recent"][-12:]:
             ts = time.strftime("%H:%M:%S", time.localtime(r["ts"]))
+            ttft = f"{r['ttft_ms']:.0f}" if r.get("ttft_ms") else "n/a"
             tpot = f"{r['tpot_ms']:.2f}" if r["tpot_ms"] else "n/a"
             tps = f"{r['decode_tps']:.1f}" if r["decode_tps"] else "n/a"
             print(f" {ts:>8} {r['prompt']:>7} {r['cached']:>7} "
-                  f"{r['hit_pct']:>5.1f}% {r['gen']:>5} {tpot:>8} {tps:>7} "
-                  f"{r['kv_tokens']:>7}")
+                  f"{r['hit_pct']:>5.1f}% {r['gen']:>5} {ttft:>8} {tpot:>8} "
+                  f"{tps:>7} {r['kv_tokens']:>7}")
         print("=" * 78)
         time.sleep(INTERVAL)
 

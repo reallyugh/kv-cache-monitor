@@ -57,18 +57,31 @@ traffic shows up in the cache monitor.
 
 - Run with `--jinja` so Qwen3.5's template emits/parses OpenAI tool calls.
 - Agent mode needs **tool calling + streaming** (both supported here).
-- Use a large context — agent prompts + tool defs + file context overflow 8192
-  fast. Recommended start command:
+- Use a large context — agent prompts + tool defs + file context overflow fast.
+  Copilot's tool definitions alone can be ~20K tokens. A 32K window overflows
+  (symptom: `Response contained no choices`); 64K gives real headroom.
+
+Recommended start command (64K, text-only, tuned for a 16GB M2):
 
 ```bash
 llama-server -hf unsloth/Qwen3.5-4B-GGUF:Q4_K_M \
-  --host 127.0.0.1 --port 8080 \
-  --ctx-size 32768 --parallel 1 --jinja \
+  --host 127.0.0.1 --port 8088 \
+  --ctx-size 65536 --parallel 1 --jinja \
+  --no-mmproj --cache-ram 2048 \
   --metrics --slots --props
 ```
 
-(`--parallel 1` gives one slot the full 32K context = cleanest prefix caching for
-a single agent stream.)
+- `--ctx-size 65536` — 64K fits because Qwen3.5's hybrid attention makes the KV
+  cache tiny (a full-context checkpoint is only ~50 MiB). RSS stays ~4.75 GB.
+- `--no-mmproj` — drop the vision projector (~0.9 GB); Copilot is text-only.
+- `--cache-ram 2048` — cap the prompt cache at 2 GB (default 8 GB) to bound RAM.
+- `--parallel 1` — one slot owns the full 64K = cleanest prefix caching.
+- Port `:8088` because `kvmon` runs the intercept on `:8080` (see KV-cache monitor
+  section). If not using the proxy, run on `:8080` directly.
+
+On a 16GB machine this is stable but tight (~0.8 GB free). If you hit memory
+pressure: quantize KV with `--cache-type-k q8_0 --cache-type-v q8_0`, lower
+`--cache-ram`, or close other apps.
 
 **VS Code setup:**
 
@@ -84,11 +97,23 @@ a single agent stream.)
 
 4. Copilot Chat → model picker → select Qwen3.5-4B → use Ask or Agent mode.
 
+**Set Copilot's own context window to match the server.** Copilot tracks a
+*separate* context limit (shown in its Session Info panel, e.g. "29.0K / 35K").
+If that cap is below the server's `--ctx-size`, Copilot truncates early and you
+waste the headroom. In the model's advanced settings raise the **context window /
+max input tokens** to ~64000 to match the 64K server. The Session Info panel also
+shows where context goes — tool definitions are usually the biggest consumer
+(~69%), so disabling unused MCP servers/tools frees far more room than anything
+else.
+
 **Caveats:**
 
 - BYOK drives **chat/agent only**, *not* inline gray-text completions.
 - Get the Model ID from `GET /v1/models` if unsure.
 - Optional: set `--api-key <key>` on llama-server to make the key field meaningful.
+- Two failure modes seen and fixed: streaming deadlock in an early `kvmon`
+  (`ERR_INCOMPLETE_CHUNKED_ENCODING`) and 32K context overflow
+  (`Response contained no choices`). See git history.
 
 ## Thinking mode (important)
 

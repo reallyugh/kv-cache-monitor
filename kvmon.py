@@ -35,11 +35,16 @@ _lock = threading.Lock()
 _history = deque(maxlen=1000)
 _agg = {"reqs": 0, "prompt_tokens": 0, "cached_tokens": 0,
         "gen_tokens": 0, "tpot_ms_sum": 0.0, "tpot_n": 0, "kv_max": 0,
-        "started": time.time()}
+        "ttft_ms_sum": 0.0, "ttft_n": 0, "started": time.time()}
 
 
-def _record(obj):
-    """Pull metrics out of a llama-server response object."""
+def _record(obj, ttft_ms=None):
+    """Pull metrics out of a llama-server response object.
+
+    ttft_ms is the proxy-observed wall-clock time to the first content token
+    (None for non-streaming responses). prefill_ms below is the server-side
+    prompt-evaluation time, which is the dominant component of TTFT.
+    """
     t = obj.get("timings") or {}
     usage = obj.get("usage") or {}
     cache_n = t.get("cache_n")
@@ -58,6 +63,7 @@ def _record(obj):
     tpot = t.get("predicted_per_token_ms")
     dps = t.get("predicted_per_second")
     pps = t.get("prompt_per_second")
+    prefill_ms = t.get("prompt_ms")
     hit = (cache_n / total_prompt * 100.0) if total_prompt else 0.0
     kv_now = total_prompt + gen_n
     rec = {
@@ -66,6 +72,8 @@ def _record(obj):
         "cached": cache_n,
         "hit_pct": round(hit, 1),
         "gen": gen_n,
+        "ttft_ms": round(ttft_ms, 1) if ttft_ms else None,
+        "prefill_ms": round(prefill_ms, 1) if prefill_ms else None,
         "tpot_ms": round(tpot, 2) if tpot else None,
         "decode_tps": round(dps, 1) if dps else None,
         "prefill_tps": round(pps, 1) if pps else None,
@@ -81,11 +89,14 @@ def _record(obj):
         if tpot:
             _agg["tpot_ms_sum"] += tpot
             _agg["tpot_n"] += 1
+        if ttft_ms:
+            _agg["ttft_ms_sum"] += ttft_ms
+            _agg["ttft_n"] += 1
         _agg["kv_max"] = max(_agg["kv_max"], kv_now)
     return rec
 
 
-def _parse(raw, ctype):
+def _parse(raw, ctype, ttft_ms=None):
     text = raw.decode("utf-8", "replace")
     objs = []
     if "text/event-stream" in (ctype or "") or text.lstrip().startswith("data:"):
@@ -105,11 +116,12 @@ def _parse(raw, ctype):
             return None
     for o in reversed(objs):
         if isinstance(o, dict) and (o.get("timings") or o.get("usage")):
-            return _record(o)
+            return _record(o, ttft_ms)
     return None
 
 
 def _fmt(rec):
+    ttft = f"{rec['ttft_ms']:>6.0f}ms" if rec.get("ttft_ms") else "   n/a"
     tpot = f"{rec['tpot_ms']:>6.2f}ms" if rec["tpot_ms"] else "   n/a"
     dps = f"{rec['decode_tps']:>5.1f}" if rec["decode_tps"] else "  n/a"
     bar_len = 20
@@ -117,7 +129,7 @@ def _fmt(rec):
     bar = "#" * filled + "-" * (bar_len - filled)
     return (f"prompt={rec['prompt']:>5}  cached={rec['cached']:>5}  "
             f"hit[{bar}]{rec['hit_pct']:>5.1f}%  gen={rec['gen']:>4}  "
-            f"TPOT={tpot}  {dps} tok/s  KV={rec['kv_tokens']:>5}"
+            f"TTFT={ttft}  TPOT={tpot}  {dps} tok/s  KV={rec['kv_tokens']:>5}"
             f"({rec['kv_pct']:>4.1f}%)")
 
 
@@ -135,11 +147,64 @@ def _stats():
         "cached_tokens_total": ct,
         "overall_hit_pct": round(ct / pt * 100, 1) if pt else 0.0,
         "gen_tokens_total": a["gen_tokens"],
+        "avg_ttft_ms": round(a["ttft_ms_sum"] / a["ttft_n"], 1) if a["ttft_n"] else None,
         "avg_tpot_ms": round(a["tpot_ms_sum"] / a["tpot_n"], 2) if a["tpot_n"] else None,
         "kv_high_water_tokens": a["kv_max"],
         "kv_high_water_pct": round(a["kv_max"] / N_CTX * 100, 1) if N_CTX else None,
         "recent": recent,
     }
+
+
+def _prometheus():
+    """Expose kvmon metrics in Prometheus text exposition format."""
+    with _lock:
+        a = dict(_agg)
+        last = _history[-1] if _history else None
+    pt, ct = a["prompt_tokens"], a["cached_tokens"]
+    avg_tpot = (a["tpot_ms_sum"] / a["tpot_n"]) if a["tpot_n"] else 0.0
+    avg_ttft = (a["ttft_ms_sum"] / a["ttft_n"]) if a["ttft_n"] else 0.0
+    lines = [
+        "# HELP kvmon_requests_total Monitored chat/completion requests.",
+        "# TYPE kvmon_requests_total counter",
+        f"kvmon_requests_total {a['reqs']}",
+        "# HELP kvmon_prompt_tokens_total Total prompt tokens (cached + evaluated).",
+        "# TYPE kvmon_prompt_tokens_total counter",
+        f"kvmon_prompt_tokens_total {pt}",
+        "# HELP kvmon_cached_tokens_total Prompt tokens served from the KV prefix cache.",
+        "# TYPE kvmon_cached_tokens_total counter",
+        f"kvmon_cached_tokens_total {ct}",
+        "# HELP kvmon_gen_tokens_total Total generated (decoded) tokens.",
+        "# TYPE kvmon_gen_tokens_total counter",
+        f"kvmon_gen_tokens_total {a['gen_tokens']}",
+        "# HELP kvmon_prefix_hit_ratio Overall cached/prompt ratio (0-1).",
+        "# TYPE kvmon_prefix_hit_ratio gauge",
+        f"kvmon_prefix_hit_ratio {ct / pt if pt else 0.0}",
+        "# HELP kvmon_avg_tpot_ms Average time per output token (ms).",
+        "# TYPE kvmon_avg_tpot_ms gauge",
+        f"kvmon_avg_tpot_ms {avg_tpot}",
+        "# HELP kvmon_avg_ttft_ms Average time to first token (ms, proxy-observed).",
+        "# TYPE kvmon_avg_ttft_ms gauge",
+        f"kvmon_avg_ttft_ms {avg_ttft}",
+        "# HELP kvmon_kv_high_water_tokens Peak KV cache occupancy (tokens).",
+        "# TYPE kvmon_kv_high_water_tokens gauge",
+        f"kvmon_kv_high_water_tokens {a['kv_max']}",
+    ]
+    if last:
+        lines += [
+            "# HELP kvmon_last_prefix_hit_ratio Prefix hit ratio of the last request (0-1).",
+            "# TYPE kvmon_last_prefix_hit_ratio gauge",
+            f"kvmon_last_prefix_hit_ratio {last['hit_pct'] / 100.0}",
+            "# HELP kvmon_last_tpot_ms TPOT of the last request (ms).",
+            "# TYPE kvmon_last_tpot_ms gauge",
+            f"kvmon_last_tpot_ms {last['tpot_ms'] or 0.0}",
+            "# HELP kvmon_last_ttft_ms TTFT of the last request (ms).",
+            "# TYPE kvmon_last_ttft_ms gauge",
+            f"kvmon_last_ttft_ms {last.get('ttft_ms') or 0.0}",
+            "# HELP kvmon_last_kv_tokens KV occupancy after the last request (tokens).",
+            "# TYPE kvmon_last_kv_tokens gauge",
+            f"kvmon_last_kv_tokens {last['kv_tokens']}",
+        ]
+    return ("\n".join(lines) + "\n").encode()
 
 
 HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "host"}
@@ -164,11 +229,20 @@ class Handler(BaseHTTPRequestHandler):
     def _handle(self):
         if self.path == "/kvmon/stats":
             return self._json(200, _stats())
+        if self.path == "/kvmon/metrics":
+            body = _prometheus()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return self.wfile.write(body)
         if self.path == "/kvmon/reset":
             with _lock:
                 _history.clear()
                 _agg.update(reqs=0, prompt_tokens=0, cached_tokens=0,
                             gen_tokens=0, tpot_ms_sum=0.0, tpot_n=0,
+                            ttft_ms_sum=0.0, ttft_n=0,
                             kv_max=0, started=time.time())
             return self._json(200, {"reset": True})
 
@@ -195,6 +269,11 @@ class Handler(BaseHTTPRequestHandler):
             req.add_header(k, v)
         if body:
             req.add_header("Content-Length", str(len(body)))
+        # Force the upstream to close at end-of-response so our read loop sees
+        # EOF instead of blocking on a kept-alive socket (the streaming deadlock
+        # that surfaced as ERR_INCOMPLETE_CHUNKED_ENCODING in clients).
+        req.add_header("Connection", "close")
+        t0 = time.time()  # for TTFT (time to first content token)
         try:
             resp = urllib.request.urlopen(req)
         except urllib.error.HTTPError as e:
@@ -213,11 +292,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
+        # Stream line-by-line so each SSE event is flushed to the client live
+        # (read(4096) would block until the buffer filled, stalling tokens and
+        # deadlocking at end-of-stream). Iterating the response uses readline().
         buf = bytearray()
-        while True:
-            chunk = resp.read(4096)
-            if not chunk:
-                break
+        ttft_ms = None
+        for chunk in resp:
+            # first chunk carrying a content delta = first token reached client
+            if monitor and ttft_ms is None and b'"content"' in chunk:
+                ttft_ms = (time.time() - t0) * 1000.0
             buf += chunk
             try:
                 self.wfile.write(chunk)
@@ -225,7 +308,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 break
         if monitor:
-            rec = _parse(bytes(buf), ctype)
+            rec = _parse(bytes(buf), ctype, ttft_ms)
             if rec:
                 print(time.strftime("%H:%M:%S "), _fmt(rec), flush=True)
 
