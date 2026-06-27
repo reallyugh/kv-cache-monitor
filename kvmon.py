@@ -29,7 +29,40 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 UPSTREAM = os.environ.get("KVMON_UPSTREAM", "http://127.0.0.1:8080")
 LISTEN_HOST = os.environ.get("KVMON_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("KVMON_PORT", "8081"))
-N_CTX = int(os.environ.get("KVMON_NCTX", "8192"))
+# Context window used for KV-utilisation %. Auto-discovered from the upstream
+# server's /props (default_generation_settings.n_ctx) and refreshed periodically,
+# so it self-corrects when llama-server is restarted with a different --ctx-size.
+# Set KVMON_NCTX to pin a fixed value and disable auto-discovery.
+_NCTX_OVERRIDE = os.environ.get("KVMON_NCTX")
+_NCTX_FALLBACK = 8192
+_n_ctx = int(_NCTX_OVERRIDE) if _NCTX_OVERRIDE else 0  # 0 = not yet discovered
+
+
+def get_nctx():
+    """Current context size for % math (override > discovered > fallback)."""
+    return _n_ctx or _NCTX_FALLBACK
+
+
+def _discover_nctx():
+    """Fetch n_ctx from upstream /props. No-op if KVMON_NCTX pins a value."""
+    global _n_ctx
+    if _NCTX_OVERRIDE:
+        return
+    try:
+        with urllib.request.urlopen(UPSTREAM + "/props", timeout=2) as r:
+            d = json.load(r)
+        n = (d.get("default_generation_settings") or {}).get("n_ctx")
+        if n and int(n) != _n_ctx:
+            _n_ctx = int(n)
+            print(f"kvmon: discovered upstream n_ctx={_n_ctx}", flush=True)
+    except Exception:
+        pass
+
+
+def _nctx_refresher():
+    while True:
+        time.sleep(60)
+        _discover_nctx()
 # When set, dump the tools[] of the next request carrying tools to this file
 # (name + approx token cost), then stop. Diagnostic for context-bloat analysis.
 CAPTURE = os.environ.get("KVMON_CAPTURE")
@@ -103,7 +136,7 @@ def _record(obj, ttft_ms=None):
         "decode_tps": round(dps, 1) if dps else None,
         "prefill_tps": round(pps, 1) if pps else None,
         "kv_tokens": kv_now,
-        "kv_pct": round(kv_now / N_CTX * 100, 1) if N_CTX else None,
+        "kv_pct": round(kv_now / get_nctx() * 100, 1),
     }
     with _lock:
         _history.append(rec)
@@ -165,7 +198,7 @@ def _stats():
     pt, ct = a["prompt_tokens"], a["cached_tokens"]
     return {
         "upstream": UPSTREAM,
-        "n_ctx": N_CTX,
+        "n_ctx": get_nctx(),
         "uptime_s": round(time.time() - a["started"], 1),
         "requests": a["reqs"],
         "prompt_tokens_total": pt,
@@ -175,7 +208,7 @@ def _stats():
         "avg_ttft_ms": round(a["ttft_ms_sum"] / a["ttft_n"], 1) if a["ttft_n"] else None,
         "avg_tpot_ms": round(a["tpot_ms_sum"] / a["tpot_n"], 2) if a["tpot_n"] else None,
         "kv_high_water_tokens": a["kv_max"],
-        "kv_high_water_pct": round(a["kv_max"] / N_CTX * 100, 1) if N_CTX else None,
+        "kv_high_water_pct": round(a["kv_max"] / get_nctx() * 100, 1),
         "recent": recent,
     }
 
@@ -343,8 +376,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    _discover_nctx()  # initial sync discovery before serving
+    src = "pinned" if _NCTX_OVERRIDE else ("discovered" if _n_ctx else "fallback")
+    threading.Thread(target=_nctx_refresher, daemon=True).start()
     print(f"kvmon: listening on http://{LISTEN_HOST}:{LISTEN_PORT} "
-          f"-> {UPSTREAM}  (n_ctx={N_CTX})", flush=True)
+          f"-> {UPSTREAM}  (n_ctx={get_nctx()}, {src})", flush=True)
     print(f"kvmon: point your client at http://{LISTEN_HOST}:{LISTEN_PORT}; "
           f"stats at /kvmon/stats", flush=True)
     ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler).serve_forever()
